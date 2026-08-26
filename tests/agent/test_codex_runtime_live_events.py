@@ -104,5 +104,30 @@ def test_failed_command_result_and_error_flag_are_preserved():
     assert calls["tool_complete"][0][3] == "[exit 2]\nboom"
 
 
+def test_opted_in_progress_callback_receives_codex_item_identity():
+    agent, calls = _recording_agent()
+
+    def record_progress(*args, **kwargs):
+        calls["tool_progress"].append((args, kwargs))
+
+    record_progress._accepts_tool_call_id = True
+    agent.tool_progress_callback = record_progress
+    bridge = make_codex_app_server_event_bridge(agent)
+    item = {
+        "type": "commandExecution",
+        "id": "exec-heartbeat",
+        "command": "sleep 30",
+        "aggregatedOutput": "",
+        "exitCode": 0,
+    }
+
+    bridge({"method": "item/started", "params": {"item": item}})
+    bridge({"method": "item/completed", "params": {"item": item}})
+
+    assert [event[1]["tool_call_id"] for event in calls["tool_progress"]] == [
+        "exec-heartbeat",
+        "exec-heartbeat",
+    ]
+
 
 

@@ -207,6 +207,53 @@ def _sse_frame(data: Any, *, event: str = None, ensure_ascii: bool = True) -> by
     return f"{prefix}data: {json.dumps(data, ensure_ascii=ensure_ascii)}\n\n".encode()
 
 
+_RUN_TOOL_HEARTBEAT_INTERVAL_SECONDS = 15.0
+
+
+class _RunToolHeartbeat:
+    """Track whether a structured run is actively executing tools."""
+
+    def __init__(self, run_id: str) -> None:
+        self._run_id = run_id
+        self._lock = threading.Lock()
+        self._active_tools: Dict[str, int] = {}
+        self._active_since: Optional[float] = None
+
+    def observe(
+        self,
+        event_type: str,
+        *,
+        tool_name: Optional[str] = None,
+        tool_call_id: Optional[str] = None,
+    ) -> None:
+        identity = str(tool_call_id or f"tool:{tool_name or 'unknown'}")
+        with self._lock:
+            if event_type == "tool.started":
+                if not self._active_tools:
+                    self._active_since = time.monotonic()
+                self._active_tools[identity] = self._active_tools.get(identity, 0) + 1
+            elif event_type == "tool.completed" and identity in self._active_tools:
+                remaining = self._active_tools[identity] - 1
+                if remaining > 0:
+                    self._active_tools[identity] = remaining
+                else:
+                    del self._active_tools[identity]
+                if not self._active_tools:
+                    self._active_since = None
+
+    def event(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if not self._active_tools or self._active_since is None:
+                return None
+            elapsed_seconds = max(0.0, time.monotonic() - self._active_since)
+        return {
+            "event": "run.heartbeat",
+            "run_id": self._run_id,
+            "timestamp": time.time(),
+            "elapsed_seconds": round(elapsed_seconds, 3),
+        }
+
+
 def _coerce_port(value: Any, default: int = DEFAULT_PORT) -> int:
     """Parse a listen port without letting malformed env/config values crash startup."""
     try:
@@ -6466,7 +6513,13 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_statuses[run_id] = current
         return current
 
-    def _make_run_event_callback(self, run_id: str, loop: "asyncio.AbstractEventLoop"):
+    def _make_run_event_callback(
+        self,
+        run_id: str,
+        loop: "asyncio.AbstractEventLoop",
+        *,
+        tool_heartbeat: Optional[_RunToolHeartbeat] = None,
+    ):
         """Return a tool_progress_callback that pushes structured events to the run's SSE queue."""
         def _push(event: Dict[str, Any]) -> None:
             self._set_run_status(
@@ -6484,6 +6537,12 @@ class APIServerAdapter(BasePlatformAdapter):
 
         def _callback(event_type: str, tool_name: str = None, preview: str = None, args=None, **kwargs):
             ts = time.time()
+            if tool_heartbeat is not None:
+                tool_heartbeat.observe(
+                    event_type,
+                    tool_name=tool_name,
+                    tool_call_id=kwargs.get("tool_call_id"),
+                )
             if event_type == "tool.started":
                 _push({
                     "event": "tool.started",
@@ -6557,6 +6616,7 @@ class APIServerAdapter(BasePlatformAdapter):
             # noise. Lifecycle boundaries (start/complete) still need to land
             # so clients can observe delegate_task timeouts and failures.
 
+        _callback._accepts_tool_call_id = True
         return _callback
 
     @_admit_api_agent_request
@@ -6662,7 +6722,12 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_streams_created[run_id] = created_at
         self._run_approval_sessions[run_id] = approval_session_key
 
-        event_cb = self._make_run_event_callback(run_id, loop)
+        tool_heartbeat = _RunToolHeartbeat(run_id)
+        event_cb = self._make_run_event_callback(
+            run_id,
+            loop,
+            tool_heartbeat=tool_heartbeat,
+        )
 
         def _put_event_if_active(event: Optional[Dict]) -> None:
             """Enqueue only while this run still owns live transport state."""
@@ -6698,6 +6763,14 @@ class APIServerAdapter(BasePlatformAdapter):
         request_profile = _api_request_profile.get()
 
         async def _run_and_close():
+            async def _emit_tool_heartbeats() -> None:
+                while True:
+                    await asyncio.sleep(_RUN_TOOL_HEARTBEAT_INTERVAL_SECONDS)
+                    event = tool_heartbeat.event()
+                    if event is not None:
+                        _put_event_if_active(event)
+
+            heartbeat_task = asyncio.create_task(_emit_tool_heartbeats())
             try:
                 self._set_run_status(run_id, "running")
                 if run_id in self._stopping_run_ids:
@@ -6938,6 +7011,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 except Exception:
                     pass
             finally:
+                heartbeat_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat_task
                 # If the asyncio wrapper is cancelled (for example via
                 # /stop), the executor thread can still be blocked waiting
                 # on an approval Event.  Unregistering here releases those

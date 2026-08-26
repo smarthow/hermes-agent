@@ -22,6 +22,7 @@ from agent.runtime_run_context import get_runtime_run_id
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
+    _RunToolHeartbeat,
     _approval_event_choices,
     cors_middleware,
     security_headers_middleware,
@@ -336,6 +337,103 @@ class TestRunStatus:
 
 
 class TestRunEvents:
+    def test_tool_heartbeat_tracks_overlapping_tools_without_payload_data(self):
+        heartbeat = _RunToolHeartbeat("run_overlap")
+
+        assert heartbeat.event() is None
+        heartbeat.observe(
+            "tool.started", tool_name="terminal", tool_call_id="long-tool",
+        )
+        heartbeat.observe(
+            "tool.started", tool_name="browser", tool_call_id="second-tool",
+        )
+        heartbeat.observe(
+            "tool.completed", tool_name="browser", tool_call_id="second-tool",
+        )
+
+        event = heartbeat.event()
+        assert event is not None
+        assert event["event"] == "run.heartbeat"
+        assert event["run_id"] == "run_overlap"
+        assert event["elapsed_seconds"] >= 0
+        assert set(event) == {
+            "event", "run_id", "timestamp", "elapsed_seconds",
+        }
+
+        # Codex can report completion for a fast item whose start was never
+        # observed. It must not retire the unrelated long-running tool.
+        heartbeat.observe(
+            "tool.completed", tool_name="search", tool_call_id="orphan-tool",
+        )
+        assert heartbeat.event() is not None
+
+        heartbeat.observe(
+            "tool.completed", tool_name="terminal", tool_call_id="long-tool",
+        )
+        assert heartbeat.event() is None
+
+    @pytest.mark.asyncio
+    async def test_events_emit_heartbeats_only_while_tool_is_active(
+        self, adapter, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            "gateway.platforms.api_server._RUN_TOOL_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+        )
+        release_tool = threading.Event()
+        app = _create_runs_app(adapter)
+
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+
+                def _create_agent(**kwargs):
+                    progress = kwargs["tool_progress_callback"]
+
+                    def _run(**_run_kwargs):
+                        progress(
+                            "tool.started",
+                            "terminal",
+                            "sensitive command preview",
+                            args={"secret": "must-not-leak"},
+                        )
+                        release_tool.wait(timeout=5)
+                        progress(
+                            "tool.completed",
+                            "terminal",
+                            duration=1.0,
+                        )
+                        return {"final_response": "done"}
+
+                    mock_agent.run_conversation.side_effect = _run
+                    mock_agent.session_prompt_tokens = 0
+                    mock_agent.session_completion_tokens = 0
+                    mock_agent.session_total_tokens = 0
+                    return mock_agent
+
+                mock_create.side_effect = _create_agent
+                response = await cli.post("/v1/runs", json={"input": "hello"})
+                run_id = (await response.json())["run_id"]
+                events_response = await cli.get(f"/v1/runs/{run_id}/events")
+
+                prefix = b""
+                while b"run.heartbeat" not in prefix:
+                    prefix += await asyncio.wait_for(
+                        events_response.content.readline(), timeout=1.0,
+                    )
+
+                release_tool.set()
+                body = (prefix + await events_response.read()).decode()
+
+        heartbeat_frame = next(
+            frame for frame in body.split("\n\n")
+            if "run.heartbeat" in frame
+        )
+        assert "elapsed_seconds" in heartbeat_frame
+        assert "sensitive command preview" not in heartbeat_frame
+        assert "must-not-leak" not in heartbeat_frame
+        assert body.rfind("run.heartbeat") < body.rfind("tool.completed")
+
     @pytest.mark.asyncio
     async def test_events_stream_returns_completed(self, adapter):
         """Events stream should receive run.completed when agent finishes."""

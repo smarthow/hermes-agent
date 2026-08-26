@@ -4635,8 +4635,11 @@ def _retry_same_provider_sync(
     # Preserve per-request attribution headers (e.g. Copilot's
     # ``x-initiator: user``) across the rebuilt-client retry — dropping them
     # here would let a recovery retry silently lose capability gating (#60293).
-    if extra_headers:
-        retry_kwargs["extra_headers"] = dict(extra_headers)
+    retry_kwargs = _merge_call_extra_headers(
+        retry_kwargs,
+        extra_headers,
+        base_url=retry_base or resolved_base_url,
+    )
     if _is_anthropic_compat_endpoint(resolved_provider, retry_base):
         retry_kwargs["messages"] = _convert_openai_images_to_anthropic(retry_kwargs["messages"])
     return _validate_llm_response(
@@ -4709,8 +4712,11 @@ async def _retry_same_provider_async(
     )
     # Preserve per-request attribution headers across the rebuilt-client
     # retry — see the sync variant above (#60293).
-    if extra_headers:
-        retry_kwargs["extra_headers"] = dict(extra_headers)
+    retry_kwargs = _merge_call_extra_headers(
+        retry_kwargs,
+        extra_headers,
+        base_url=retry_base or resolved_base_url,
+    )
     if _is_anthropic_compat_endpoint(resolved_provider, retry_base):
         retry_kwargs["messages"] = _convert_openai_images_to_anthropic(retry_kwargs["messages"])
     return _validate_llm_response(
@@ -8469,6 +8475,23 @@ def _build_call_kwargs(
     return with_runtime_run_header(kwargs, base_url=base_url)
 
 
+def _merge_call_extra_headers(
+    kwargs: dict[str, Any],
+    extra_headers: Optional[Dict[str, str]],
+    *,
+    base_url: Optional[str],
+) -> dict[str, Any]:
+    """Merge per-call headers without allowing them to erase run context."""
+    if not extra_headers:
+        return kwargs
+    result = dict(kwargs)
+    existing = result.get("extra_headers")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(extra_headers)
+    result["extra_headers"] = merged
+    return with_runtime_run_header(result, base_url=base_url)
+
+
 def _validate_llm_response(
     response: Any,
     task: Optional[str] = None,
@@ -9210,8 +9233,11 @@ def _call_llm_impl(
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
         reasoning_config=reasoning_config,
         base_url=_base_info or resolved_base_url, task=task)
-    if extra_headers:
-        kwargs["extra_headers"] = dict(extra_headers)
+    kwargs = _merge_call_extra_headers(
+        kwargs,
+        extra_headers,
+        base_url=_base_info or resolved_base_url,
+    )
 
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
     _client_base = str(getattr(client, "base_url", "") or "")

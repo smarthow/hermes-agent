@@ -112,6 +112,29 @@ def test_default_sequential_path_warns_repeated_exact_failure_without_blocking_e
     assert agent._tool_guardrail_halt_decision is None
 
 
+def test_opted_in_progress_callback_receives_tool_call_identity():
+    agent = _make_agent("web_search")
+    progress = []
+
+    def record_progress(event, name, preview, args, **kwargs):
+        progress.append((event, name, kwargs))
+
+    record_progress._accepts_tool_call_id = True
+    agent.tool_progress_callback = record_progress
+    tc = _mock_tool_call("web_search", '{"query": "heartbeat"}', "call-heartbeat")
+    msg = SimpleNamespace(content="", tool_calls=[tc])
+
+    with patch("run_agent.handle_function_call", return_value='{"ok": true}'):
+        agent._execute_tool_calls_sequential(msg, [], "task-1")
+
+    lifecycle = [event for event in progress if event[0] in {"tool.started", "tool.completed"}]
+    assert [event[0] for event in lifecycle] == ["tool.started", "tool.completed"]
+    assert [event[2]["tool_call_id"] for event in lifecycle] == [
+        "call-heartbeat",
+        "call-heartbeat",
+    ]
+
+
 def test_config_enabled_hard_stop_blocks_repeated_exact_failure_before_execution():
     agent = _make_agent("web_search", config=_hard_stop_config())
     args = {"query": "same"}
