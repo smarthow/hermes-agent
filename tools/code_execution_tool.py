@@ -1286,6 +1286,11 @@ def execute_code(
             "terminal(command=...) instead."
         )
 
+    from tools.workspace_quota import workspace_write_denial
+    capacity_error = workspace_write_denial()
+    if capacity_error:
+        return tool_error(capacity_error)
+
     # Dispatch: remote backends use file-based RPC, local uses UDS
     from tools.terminal_tool import _get_env_config, _docker_has_host_access
     _env_config = _get_env_config()

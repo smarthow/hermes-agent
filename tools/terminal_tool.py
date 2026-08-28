@@ -2617,6 +2617,14 @@ def terminal_tool(
             image = ""
 
         cwd = overrides.get("cwd") or get_session_cwd(task_id) or config["cwd"]
+        from tools.workspace_quota import (
+            is_read_only_command, is_workspace_cleanup_command, workspace_write_denial,
+        )
+        capacity_error = workspace_write_denial()
+        if capacity_error and not (
+            is_read_only_command(command) or is_workspace_cleanup_command(command)
+        ):
+            return tool_error(capacity_error)
         # Session-scoped mount resolution (single owner: _resolve_task_host_cwd).
         # Under per-session isolation a fresh session must not inherit the
         # process-global TERMINAL_CWD mount left behind by a previous session.

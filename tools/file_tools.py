@@ -2181,6 +2181,13 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     Pass ``True`` after explicit user direction — same shape as ``force``
     on the terminal tool.
     """
+    from tools.workspace_quota import workspace_write_denial
+    capacity_error = workspace_write_denial(
+        incoming_bytes=len(content.encode("utf-8")) if isinstance(content, str) else 0,
+        target_path=path,
+    )
+    if capacity_error:
+        return tool_error(capacity_error)
     sensitive_err = _check_sensitive_path(path, task_id)
     if sensitive_err:
         return tool_error(sensitive_err)
@@ -2269,6 +2276,24 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
     targets under another profile's skills/plugins/cron/memories
     directory. Same shape as ``write_file``'s flag.
     """
+    from tools.workspace_quota import workspace_write_denial
+    proposed = patch if mode == "patch" else new_string
+    delete_only = False
+    if mode == "patch" and isinstance(patch, str):
+        import re as _capacity_re
+        operations = _capacity_re.findall(
+            r"^\*\*\*\s*(Add|Update|Delete|Move)\s+File:", patch,
+            _capacity_re.MULTILINE,
+        )
+        delete_only = bool(operations) and set(operations) == {"Delete"}
+    capacity_error = None if delete_only else workspace_write_denial(
+        incoming_bytes=(
+            len(proposed.encode("utf-8")) if isinstance(proposed, str) else 0
+        ),
+        target_path=path,
+    )
+    if capacity_error:
+        return tool_error(capacity_error)
     # Check sensitive paths for both replace (explicit path) and V4A patch (extract paths)
     _paths_to_check = []
     if path:
