@@ -26,6 +26,11 @@ def test_capacity_guard_blocks_writes_but_keeps_read_commands(monkeypatch, tmp_p
     assert is_read_only_command("git status --short") is True
     assert is_read_only_command("printf value > output.txt") is False
     assert is_read_only_command("python script.py") is False
+    assert is_read_only_command("find . -exec python writer.py ;") is False
+    assert is_read_only_command("sort input.txt -o output.txt") is False
+    assert is_read_only_command("git diff --output=changes.txt") is False
+    assert is_read_only_command("ls\npython writer.py") is False
+    assert is_read_only_command("ls & python writer.py") is False
     assert is_workspace_cleanup_command(f"rm -rf {tmp_path / 'cache'}") is True
     assert is_workspace_cleanup_command("rm -rf /") is False
 

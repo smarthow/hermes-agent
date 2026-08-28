@@ -13,6 +13,7 @@ _READ_ONLY_COMMANDS = {
     "pwd", "readlink", "realpath", "rg", "sort", "stat", "tail", "uniq", "wc",
 }
 _READ_ONLY_GIT = {"branch", "diff", "log", "show", "status"}
+_SHELL_CONTROL_TOKENS = (">", "<", "|", ";", "&", "\n", "\r", "`", "$(")
 
 
 def _configured_limit(name: str) -> int | None:
@@ -80,7 +81,7 @@ def workspace_write_denial(
 
 def is_read_only_command(command: str) -> bool:
     """Conservative allowlist used only while the disk write guard is active."""
-    if any(token in command for token in (">", "<", "|", ";", "&&", "||", "`", "$(")):
+    if any(token in command for token in _SHELL_CONTROL_TOKENS):
         return False
     try:
         parts = shlex.split(command)
@@ -89,14 +90,28 @@ def is_read_only_command(command: str) -> bool:
     if not parts:
         return True
     executable = Path(parts[0]).name
+    if executable == "find" and any(
+        part in {"-delete", "-exec", "-execdir", "-fprint", "-fprintf", "-fls"}
+        for part in parts[1:]
+    ):
+        return False
+    if executable == "sort" and any(
+        part == "-o" or part.startswith("--output") for part in parts[1:]
+    ):
+        return False
     if executable in _READ_ONLY_COMMANDS:
         return True
-    return executable == "git" and len(parts) > 1 and parts[1] in _READ_ONLY_GIT
+    return (
+        executable == "git"
+        and len(parts) > 1
+        and parts[1] in _READ_ONLY_GIT
+        and not any(part.startswith("--output") for part in parts[2:])
+    )
 
 
 def is_workspace_cleanup_command(command: str) -> bool:
     """Allow explicit ``rm`` targets contained by the assigned workspace."""
-    if any(token in command for token in (">", "<", "|", ";", "&&", "||", "`", "$(")):
+    if any(token in command for token in _SHELL_CONTROL_TOKENS):
         return False
     root = _workspace_root()
     if root is None:

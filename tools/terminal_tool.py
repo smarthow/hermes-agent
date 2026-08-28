@@ -2620,10 +2620,11 @@ def terminal_tool(
         from tools.workspace_quota import (
             is_read_only_command, is_workspace_cleanup_command, workspace_write_denial,
         )
-        capacity_error = workspace_write_denial()
-        if capacity_error and not (
+        recovery_safe = (
             is_read_only_command(command) or is_workspace_cleanup_command(command)
-        ):
+        )
+        capacity_error = None if recovery_safe else workspace_write_denial()
+        if capacity_error:
             return tool_error(capacity_error)
         # Session-scoped mount resolution (single owner: _resolve_task_host_cwd).
         # Under per-session isolation a fresh session must not inherit the
