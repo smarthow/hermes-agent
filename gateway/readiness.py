@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from gateway.disk_status import classify_disk_pressure
 from hermes_constants import get_hermes_home
 
 
@@ -62,8 +63,22 @@ def _probe_disk(home: Path) -> dict[str, Any]:
     try:
         usage = shutil.disk_usage(home)
         used_pct = round((usage.used / usage.total) * 100, 1) if usage.total else 0.0
-        status = "degraded" if used_pct >= _DISK_DEGRADED_PERCENT else "ok"
-        return _check(status, used_percent=used_pct, free_bytes=usage.free)
+        total_mb = usage.total // (1024 * 1024)
+        free_mb = usage.free // (1024 * 1024)
+        pressure = classify_disk_pressure(free_mb, total_mb)
+        status = (
+            "degraded"
+            if used_pct >= _DISK_DEGRADED_PERCENT or pressure != "ok"
+            else "ok"
+        )
+        return _check(
+            status,
+            pressure=pressure,
+            total_mb=total_mb,
+            free_mb=free_mb,
+            used_percent=used_pct,
+            free_bytes=usage.free,
+        )
     except Exception as exc:
         return _check("degraded", type(exc).__name__)
 

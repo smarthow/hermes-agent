@@ -1775,6 +1775,8 @@ class ShellFileOperations(FileOperations):
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to delete {path}: {(result.stdout or '').strip() or 'unknown error'}")
 
+        from tools.workspace_quota import invalidate_workspace_size_cache
+        invalidate_workspace_size_cache(None)
         return WriteResult()
 
     def move_file(self, src: str, dst: str) -> WriteResult:
@@ -1785,9 +1787,42 @@ class ShellFileOperations(FileOperations):
             denied = get_write_denied_error(p, verb="Move")
             if denied:
                 return WriteResult(error=denied)
-        result = self._exec(
-            f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}"
+        from tools.workspace_quota import workspace_move_reservation
+
+        size_snippet = (
+            "import os, pathlib\n"
+            f"p = pathlib.Path({src!r})\n"
+            "if p.is_dir() and not p.is_symlink():\n"
+            "    total = 0\n"
+            "    for current, dirs, files in os.walk(p, followlinks=False):\n"
+            "        for name in files:\n"
+            "            try: total += (pathlib.Path(current) / name).lstat().st_size\n"
+            "            except OSError: pass\n"
+            "    print(total)\n"
+            "else:\n"
+            "    print(p.lstat().st_size)\n"
         )
+        size_result = self._exec(
+            f"python3 -c {self._escape_shell_arg(size_snippet)}"
+        )
+        if size_result.exit_code != 0 and "python3" in (size_result.stdout or ""):
+            size_result = self._exec(
+                f"python -c {self._escape_shell_arg(size_snippet)}"
+            )
+        try:
+            source_bytes = int((size_result.stdout or "").strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            source_bytes = None
+        with workspace_move_reservation(
+            src, dst, incoming_bytes=source_bytes,
+        ) as (capacity_error, commit_capacity):
+            if capacity_error:
+                return WriteResult(error=capacity_error)
+            result = self._exec(
+                f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}"
+            )
+            if result.exit_code == 0:
+                commit_capacity()
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
         return WriteResult()
@@ -2000,7 +2035,18 @@ class ShellFileOperations(FileOperations):
                     "UTF-8. The file was NOT created or modified."
                 )
             )
-        write_result = self._atomic_write(path, content)
+        from tools.workspace_quota import workspace_write_reservation
+
+        with workspace_write_reservation(
+            incoming_bytes=len(content_bytes),
+            peak_bytes=len(content_bytes),
+            target_path=path,
+        ) as (capacity_error, commit_capacity):
+            if capacity_error:
+                return WriteResult(error=capacity_error)
+            write_result = self._atomic_write(path, content)
+            if write_result.exit_code == 0:
+                commit_capacity()
 
         if write_result.exit_code != 0:
             return WriteResult(error=f"Failed to write file: {write_result.stdout}")

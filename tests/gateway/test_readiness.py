@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 from gateway.readiness import collect_runtime_readiness
 
@@ -18,6 +19,11 @@ def test_collect_runtime_readiness_reports_healthy_local_runtime(tmp_path, monke
     with sqlite3.connect(home / "state.db") as conn:
         conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
     monkeypatch.setenv("HERMES_HOME", str(home))
+    gib = 1024**3
+    monkeypatch.setattr(
+        "gateway.readiness.shutil.disk_usage",
+        lambda _path: SimpleNamespace(total=100 * gib, used=40 * gib, free=60 * gib),
+    )
 
     result = collect_runtime_readiness(
         configured_model="test/model",
@@ -59,3 +65,25 @@ def test_collect_runtime_readiness_degrades_on_invalid_config_and_stopped_gatewa
     assert (home / "config.yaml").read_text(encoding="utf-8") == "model: [unterminated"
 
 
+def test_collect_runtime_readiness_reports_canonical_critical_disk_pressure(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    gib = 1024**3
+    monkeypatch.setattr(
+        "gateway.readiness.shutil.disk_usage",
+        lambda _path: SimpleNamespace(total=10 * gib, used=10 * gib - 200 * 1024**2, free=200 * 1024**2),
+    )
+
+    result = collect_runtime_readiness(
+        configured_model="test/model",
+        runtime_status={"gateway_state": "running", "platforms": {}},
+    )
+
+    disk = result["checks"]["disk"]
+    assert disk["status"] == "degraded"
+    assert disk["pressure"] == "critical"
+    assert disk["free_mb"] == 200
+    assert disk["total_mb"] == 10 * 1024

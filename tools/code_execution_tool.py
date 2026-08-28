@@ -1286,8 +1286,27 @@ def execute_code(
             "terminal(command=...) instead."
         )
 
-    from tools.workspace_quota import workspace_write_denial
-    capacity_error = workspace_write_denial()
+    from tools.terminal_tool import (
+        _get_env_config, _resolve_task_host_cwd, resolve_task_overrides,
+    )
+    from tools.workspace_quota import (
+        invalidate_workspace_size_cache, mark_workspace_cache_unsafe,
+        workspace_write_denial,
+    )
+    effective_task_id = task_id or "default"
+    env_config = _get_env_config()
+    overrides = resolve_task_overrides(effective_task_id)
+    capacity_root = (
+        _resolve_task_host_cwd(env_config, effective_task_id)
+        or overrides.get("cwd")
+        or env_config["cwd"]
+    )
+    invalidate_workspace_size_cache(capacity_root)
+    mark_workspace_cache_unsafe(capacity_root)
+    capacity_error = workspace_write_denial(
+        workspace_root=capacity_root,
+        use_cache=False,
+    )
     if capacity_error:
         return tool_error(capacity_error)
 

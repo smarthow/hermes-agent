@@ -2617,19 +2617,47 @@ def terminal_tool(
             image = ""
 
         cwd = overrides.get("cwd") or get_session_cwd(task_id) or config["cwd"]
+        # Resolve the raw session's host workspace before capacity checks. A
+        # process-global TERMINAL_CWD can belong to a different live session.
+        host_cwd = _resolve_task_host_cwd(config, task_id)
+        capacity_root = host_cwd or overrides.get("cwd") or config["cwd"]
+        from tools.approval import get_current_session_key
+        quota_session_key = get_current_session_key(default="") or (task_id or "")
+        quota_command_cwd = _resolve_command_cwd(
+            workdir=workdir,
+            default_cwd=cwd,
+            session_key=quota_session_key,
+            env_type=env_type,
+        )
         from tools.workspace_quota import (
-            is_read_only_command, is_workspace_cleanup_command, workspace_write_denial,
+            execute_workspace_cleanup,
+            invalidate_workspace_size_cache, is_read_only_command,
+            mark_workspace_cache_unsafe, prepare_workspace_cleanup,
+            workspace_write_denial,
         )
-        recovery_safe = (
-            is_read_only_command(command) or is_workspace_cleanup_command(command)
+        read_only_safe = is_read_only_command(command)
+        cleanup_plan = prepare_workspace_cleanup(
+            command,
+            workspace_root=capacity_root,
+            command_cwd=quota_command_cwd,
+            runtime_workspace_root=config["cwd"] if host_cwd else None,
         )
-        capacity_error = None if recovery_safe else workspace_write_denial()
+        cleanup_safe = not background and cleanup_plan is not None
+        recovery_safe = read_only_safe or cleanup_safe
+        if recovery_safe:
+            capacity_error = None
+        else:
+            invalidate_workspace_size_cache(capacity_root)
+            mark_workspace_cache_unsafe(capacity_root)
+            capacity_error = workspace_write_denial(
+                workspace_root=capacity_root,
+                use_cache=False,
+            )
         if capacity_error:
             return tool_error(capacity_error)
         # Session-scoped mount resolution (single owner: _resolve_task_host_cwd).
         # Under per-session isolation a fresh session must not inherit the
         # process-global TERMINAL_CWD mount left behind by a previous session.
-        host_cwd = _resolve_task_host_cwd(config, task_id)
         # A per-task cwd override (registered by the gateway/TUI for workspace
         # tracking, or by RL/benchmark envs) wins over config["cwd"] — but
         # config["cwd"] was already sanitized for container backends in
@@ -2978,6 +3006,25 @@ def terminal_tool(
             elif approval.get("smart_approved"):
                 desc = approval.get("description", "flagged as dangerous")
                 approval_note = f"Command was flagged ({desc}) and auto-approved by smart approval."
+
+        if cleanup_safe and cleanup_plan is not None:
+            try:
+                removed = execute_workspace_cleanup(cleanup_plan)
+                result_dict = {
+                    "output": "",
+                    "exit_code": 0,
+                    "error": "",
+                    "workspace_entries_removed": removed,
+                }
+                if approval_note:
+                    result_dict["approval"] = approval_note
+                return json.dumps(result_dict, ensure_ascii=False)
+            except OSError as exc:
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": f"Workspace cleanup failed: {exc}",
+                }, ensure_ascii=False)
 
         # Prepare command for execution
         pty_disabled_reason = None
@@ -3533,6 +3580,8 @@ def terminal_tool(
             if sudo_cache_cleared:
                 result_dict["sudo_cache_cleared"] = True
 
+            if (cleanup_safe or not recovery_safe) and result_dict.get("exit_code") == 0:
+                invalidate_workspace_size_cache(capacity_root)
             return json.dumps(result_dict, ensure_ascii=False)
 
     except EnvironmentConnectionError as e:

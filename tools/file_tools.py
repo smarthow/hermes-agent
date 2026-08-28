@@ -304,6 +304,11 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     return _configured_terminal_cwd()
 
 
+def _assigned_workspace_root(task_id: str = "default") -> str | None:
+    """Return the immutable quota anchor, not the session's live subdirectory."""
+    return _registered_task_cwd_override(task_id) or _configured_terminal_cwd()
+
+
 def _resolve_base_dir(
     task_id: str = "default",
     *,
@@ -2181,13 +2186,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     Pass ``True`` after explicit user direction — same shape as ``force``
     on the terminal tool.
     """
-    from tools.workspace_quota import workspace_write_denial
-    capacity_error = workspace_write_denial(
-        incoming_bytes=len(content.encode("utf-8")) if isinstance(content, str) else 0,
-        target_path=path,
-    )
-    if capacity_error:
-        return tool_error(capacity_error)
+    workspace_root = _assigned_workspace_root(task_id)
     sensitive_err = _check_sensitive_path(path, task_id)
     if sensitive_err:
         return tool_error(sensitive_err)
@@ -2219,7 +2218,11 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
         if _resolved is None:
             stale_warning = _check_file_staleness(path, task_id)
             file_ops = _get_file_ops(task_id)
-            result = file_ops.write_file(path, content)
+            from tools.workspace_quota import workspace_root_scope
+            with workspace_root_scope(
+                workspace_root, runtime_root=getattr(file_ops, "cwd", None),
+            ):
+                result = file_ops.write_file(path, content)
             result_dict = result.to_dict()
             if stale_warning:
                 result_dict["_warning"] = stale_warning
@@ -2240,7 +2243,11 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             # terminal's cwd (the worktree-cwd bug). Lowest priority of the three.
             cwd_warning = _path_resolution_warning(path, Path(_resolved), task_id)
             file_ops = _get_file_ops(task_id)
-            result = file_ops.write_file(_resolved, content)
+            from tools.workspace_quota import workspace_root_scope
+            with workspace_root_scope(
+                workspace_root, runtime_root=getattr(file_ops, "cwd", None),
+            ):
+                result = file_ops.write_file(_resolved, content)
             result_dict = result.to_dict()
             effective_warning = cross_warning or stale_warning or cwd_warning
             if effective_warning:
@@ -2276,24 +2283,7 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
     targets under another profile's skills/plugins/cron/memories
     directory. Same shape as ``write_file``'s flag.
     """
-    from tools.workspace_quota import workspace_write_denial
-    proposed = patch if mode == "patch" else new_string
-    delete_only = False
-    if mode == "patch" and isinstance(patch, str):
-        import re as _capacity_re
-        operations = _capacity_re.findall(
-            r"^\*\*\*\s*(Add|Update|Delete|Move)\s+File:", patch,
-            _capacity_re.MULTILINE,
-        )
-        delete_only = bool(operations) and set(operations) == {"Delete"}
-    capacity_error = None if delete_only else workspace_write_denial(
-        incoming_bytes=(
-            len(proposed.encode("utf-8")) if isinstance(proposed, str) else 0
-        ),
-        target_path=path,
-    )
-    if capacity_error:
-        return tool_error(capacity_error)
+    workspace_root = _assigned_workspace_root(task_id)
     # Check sensitive paths for both replace (explicit path) and V4A patch (extract paths)
     _paths_to_check = []
     if path:
@@ -2411,7 +2401,13 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                 # path would let the two layers disagree about which file is
                 # being edited.
                 _replace_target = _path_to_resolved.get(path) or path
-                result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
+                from tools.workspace_quota import workspace_root_scope
+                with workspace_root_scope(
+                    workspace_root, runtime_root=getattr(file_ops, "cwd", None),
+                ):
+                    result = file_ops.patch_replace(
+                        _replace_target, old_string, new_string, replace_all,
+                    )
             elif mode == "patch":
                 if not patch:
                     return tool_error("patch content required")
@@ -2423,7 +2419,11 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                 patch_for_ops = _rewrite_v4a_patch_paths_for_host(
                     patch, _path_to_resolved, file_ops
                 )
-                result = file_ops.patch_v4a(patch_for_ops)
+                from tools.workspace_quota import workspace_root_scope
+                with workspace_root_scope(
+                    workspace_root, runtime_root=getattr(file_ops, "cwd", None),
+                ):
+                    result = file_ops.patch_v4a(patch_for_ops)
             else:
                 return tool_error(f"Unknown mode: {mode}")
 
